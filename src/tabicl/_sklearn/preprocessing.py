@@ -17,7 +17,6 @@ from sklearn.preprocessing import (
     FunctionTransformer,
     OrdinalEncoder,
     StandardScaler,
-    PowerTransformer,
     QuantileTransformer,
     RobustScaler,
 )
@@ -643,6 +642,257 @@ class RTDLQuantileTransformer(BaseEstimator, TransformerMixin):
         return X_noisy
 
 
+class YeoJohnsonTransformer(TransformerMixin, BaseEstimator):
+    """Yeo-Johnson power transform followed by standardization.
+
+    Equivalent to ``PowerTransformer(method="yeo-johnson")`` up to the tolerance of
+    the exponent search, but searches the exponents of many features at once, which
+    is much faster for tables with many features.
+
+    Attributes
+    ----------
+    lambdas_ : ndarray of shape (n_features,)
+        The exponent of the transform for each feature.
+
+    mean_ : ndarray of shape (n_features,)
+        Mean of each transformed feature.
+
+    scale_ : ndarray of shape (n_features,)
+        Standard deviation of each transformed feature.
+    """
+
+    # Number of table cells processed at once.
+    _CHUNK_CELLS = 2**18
+    # Upper bound on the steps of the exponent search.
+    _MAX_ITERATIONS = 100
+
+    def fit(self, X, y=None):
+        """Fit the exponents and the standardization.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            The training data. NaN values are ignored.
+
+        y : None
+            Ignored.
+
+        Returns
+        -------
+        self : YeoJohnsonTransformer
+            Returns self.
+        """
+        self.fit_transform(X)
+        return self
+
+    def fit_transform(self, X, y=None):
+        """Fit to X and return the transformed X.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            The training data. NaN values are ignored.
+
+        y : None
+            Ignored.
+
+        Returns
+        -------
+        X_out : ndarray of shape (n_samples, n_features)
+            The transformed data.
+        """
+        X = np.asarray(X)
+        n_features = X.shape[1]
+        self.lambdas_ = np.ones(n_features)
+        self.mean_ = np.zeros(n_features)
+        self.scale_ = np.ones(n_features)
+        out = np.empty(X.shape, dtype=self._output_dtype(X))
+
+        with np.errstate(divide="ignore", invalid="ignore"):
+            for cols in self._column_chunks(X):
+                x = X[:, cols].astype(np.float64, copy=False)
+                lambdas = self._search_lambdas(x, np.finfo(out.dtype))
+                transformed = self._yeo_johnson(x, lambdas)
+                mean, var, count = self._moments(transformed)
+                scale = np.where(self._is_constant(mean, var, count), 1.0, np.sqrt(var))
+                self.lambdas_[cols], self.mean_[cols], self.scale_[cols] = lambdas, mean, scale
+                out[:, cols] = (transformed - mean) / scale
+
+        return out
+
+    def transform(self, X):
+        """Apply the fitted transform.
+
+        Parameters
+        ----------
+        X : array-like of shape (n_samples, n_features)
+            The data to transform.
+
+        Returns
+        -------
+        X_out : ndarray of shape (n_samples, n_features)
+            The transformed data.
+
+        Raises
+        ------
+        ValueError
+            If a value is too far outside the range seen in ``fit`` and overflows.
+        """
+        check_is_fitted(self)
+        X = np.asarray(X)
+        out = np.empty(X.shape, dtype=self._output_dtype(X))
+
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for cols in self._column_chunks(X):
+                x = X[:, cols].astype(np.float64, copy=False)
+                transformed = self._yeo_johnson(x, self.lambdas_[cols])
+                out[:, cols] = (transformed - self.mean_[cols]) / self.scale_[cols]
+
+        if np.isinf(out).any():
+            raise ValueError("The Yeo-Johnson transform overflowed.")
+        return out
+
+    @staticmethod
+    def _output_dtype(X):
+        return np.float32 if X.dtype == np.float32 else np.float64
+
+    def _column_chunks(self, X):
+        step = max(1, self._CHUNK_CELLS // max(1, X.shape[0]))
+        for start in range(0, X.shape[1], step):
+            yield slice(start, start + step)
+
+    @staticmethod
+    def _moments(values):
+        """Mean, variance and count of each column, ignoring NaN."""
+        count = np.count_nonzero(~np.isnan(values), axis=0)
+        total = np.sum if (count == len(values)).all() else np.nansum
+        mean = total(values, axis=0) / count
+        var = total((values - mean) ** 2, axis=0) / count
+        return mean, var, count
+
+    @staticmethod
+    def _is_constant(mean, var, count):
+        # Same tolerance as scikit-learn's scalers.
+        eps = np.finfo(np.float64).eps
+        return (count == 0) | (var <= count * eps * var + (count * mean * eps) ** 2)
+
+    @staticmethod
+    def _yeo_johnson(x, lambdas):
+        exponent = np.where(x >= 0, lambdas, 2.0 - lambdas)
+        log_abs = np.log1p(np.abs(x))
+        out = np.where(exponent == 0, log_abs, np.expm1(exponent * log_abs) / exponent)
+        return np.copysign(out, x)
+
+    def _search_lambdas(self, x, finfo):
+        """Maximum-likelihood exponent of each column of x."""
+        positive = x >= 0
+        negative = x < 0
+        sign = np.where(positive, 1.0, -1.0)
+        abs_x = np.abs(x)
+        log_abs = np.log1p(abs_x)
+        mean, var, count = self._moments(x)
+        log_jacobian = np.nansum(sign * log_abs, axis=0)
+
+        def neg_log_likelihood(lambdas):
+            exponent = np.where(positive, lambdas, 2.0 - lambdas)
+            transformed = np.expm1(exponent * log_abs)
+            transformed /= exponent
+            transformed *= sign
+            variance = self._moments(transformed)[1]
+            out = 0.5 * count * np.log(variance) - (lambdas - 1.0) * log_jacobian
+            return np.where(np.isfinite(out), out, np.inf)
+
+        # Interval of exponents that cannot overflow, as in
+        # scipy.stats.yeojohnson_normmax.
+        log_eps = np.log(finfo.eps)
+        log1p_max = np.log1p(20 * np.fmax.reduce(abs_x, axis=0))
+        lo = (np.log(finfo.tiny) - log_eps) / 2 / log1p_max
+        hi = (np.log(finfo.max) + log_eps) / 2 / log1p_max
+        any_negative = negative.any(axis=0)
+        all_negative = (negative | np.isnan(x)).all(axis=0)
+        a = np.where(all_negative, 2 - hi, np.where(any_negative, np.maximum(2 - hi, lo), lo))
+        b = np.where(all_negative, 2 - lo, np.where(any_negative, np.minimum(2 - lo, hi), hi))
+
+        lambdas = self._minimize_bounded(neg_log_likelihood, a, b)
+
+        # Constant columns keep the identity, as in scikit-learn.
+        return np.where(self._is_constant(mean, var, count), 1.0, lambdas)
+
+    def _minimize_bounded(self, func, a, b):
+        """Minimize each component of func over [a, b] with Brent's method.
+
+        Same algorithm and tolerance as ``scipy.optimize.fminbound``, with one
+        search per component of ``a`` and ``b`` advancing together.
+        """
+        golden = 0.5 * (3.0 - np.sqrt(5.0))
+        sqrt_eps = np.sqrt(np.finfo(np.float64).eps)
+        xtol = 1.48e-8
+
+        # x is the best point so far, v and w the two previous best ones.
+        x = a + golden * (b - a)
+        v, w = x.copy(), x.copy()
+        fx = func(x)
+        fv, fw = fx.copy(), fx.copy()
+        step = np.zeros_like(x)
+        previous_step = np.zeros_like(x)
+
+        for _ in range(self._MAX_ITERATIONS):
+            middle = 0.5 * (a + b)
+            tol1 = sqrt_eps * np.abs(x) + xtol / 3.0
+            tol2 = 2.0 * tol1
+            active = np.abs(x - middle) > tol2 - 0.5 * (b - a)
+            if not active.any():
+                break
+
+            # Parabolic step through x, v and w, when it is small and inside [a, b].
+            r = (x - w) * (fx - fv)
+            q = (x - v) * (fx - fw)
+            p = (x - v) * q - (x - w) * r
+            q = 2.0 * (q - r)
+            p = np.where(q > 0, -p, p)
+            q = np.abs(q)
+            parabolic = (
+                (np.abs(previous_step) > tol1)
+                & (np.abs(p) < np.abs(0.5 * q * previous_step))
+                & (p > q * (a - x))
+                & (p < q * (b - x))
+            )
+            parabolic_step = p / q
+            u = x + parabolic_step
+            near_bound = ((u - a) < tol2) | ((b - u) < tol2)
+            towards_middle = np.where(middle >= x, 1.0, -1.0)
+            parabolic_step = np.where(near_bound, tol1 * towards_middle, parabolic_step)
+
+            # Golden-section step otherwise.
+            golden_previous = np.where(x >= middle, a - x, b - x)
+            previous_step = np.where(parabolic, step, golden_previous)
+            step = np.where(parabolic, parabolic_step, golden * golden_previous)
+
+            direction = np.where(step >= 0, 1.0, -1.0)
+            u = x + direction * np.maximum(np.abs(step), tol1)
+            fu = func(u)
+
+            better = active & (fu <= fx)
+            worse = active & ~better
+            a, b = (
+                np.where(better & (u >= x), x, np.where(worse & (u < x), u, a)),
+                np.where(better & (u < x), x, np.where(worse & (u >= x), u, b)),
+            )
+            second = worse & ((fu <= fw) | (w == x))
+            third = worse & ~second & ((fu <= fv) | (v == x) | (v == w))
+            v, fv = (
+                np.where(better | second, w, np.where(third, u, v)),
+                np.where(better | second, fw, np.where(third, fu, fv)),
+            )
+            w, fw = (
+                np.where(better, x, np.where(second, u, w)),
+                np.where(better, fx, np.where(second, fu, fw)),
+            )
+            x, fx = np.where(better, u, x), np.where(better, fu, fx)
+
+        return x
+
+
 class PreprocessingPipeline(TransformerMixin, BaseEstimator):
     """Preprocessing pipeline for tabular data.
 
@@ -670,7 +920,7 @@ class PreprocessingPipeline(TransformerMixin, BaseEstimator):
         The fitted standard scaler.
 
     normalizer_ : sklearn transformer or None
-        The fitted normalization transformer (``PowerTransformer``,
+        The fitted normalization transformer (``YeoJohnsonTransformer``,
         ``QuantileTransformer``, ``RTDLQuantileTransformer``, or
         ``RobustScaler``). ``None`` when ``normalization_method='none'``.
 
@@ -716,7 +966,7 @@ class PreprocessingPipeline(TransformerMixin, BaseEstimator):
         # 2. Apply normalization
         if self.normalization_method != "none":
             if self.normalization_method == "power":
-                self.normalizer_ = PowerTransformer(method="yeo-johnson", standardize=True)
+                self.normalizer_ = YeoJohnsonTransformer()
             elif self.normalization_method == "quantile":
                 self.normalizer_ = QuantileTransformer(output_distribution="normal", random_state=self.random_state)
             elif self.normalization_method == "quantile_rtdl":
